@@ -215,6 +215,39 @@ fn mesh_chunks_fit_u16_indices() {
     assert!(total_tris > 0, "меши не содержат ни одного треугольника");
 }
 
+/// Регрессия: полоски границ строились из квадов [a,b,c,d], но индексы шли
+/// последовательными (0,1,2),(3,4,5),... — второй треугольник квада получался
+/// (d, a_next, b_next) и растягивался светлой серой полосой через соседние
+/// рёбра, закрашивая заливки. Правильная разбивка квада: (0,1,2) и (0,2,3).
+#[test]
+fn border_mesh_quads_triangulated_correctly() {
+    let m = gen::generate(200, 42);
+    let meshes = mesh::build(&m);
+
+    let mut quads = 0usize;
+    for chunk in &meshes.borders {
+        let n = chunk.vertices.len();
+        assert_eq!(n % 4, 0, "вершин границ должно быть кратно 4 (квады)");
+        assert_eq!(
+            chunk.indices.len() % 6,
+            0,
+            "на квад должно приходиться 2 треугольника (6 индексов)"
+        );
+        for (q, pair) in chunk.indices.chunks(6).enumerate() {
+            let base = (q * 4) as u16;
+            assert_eq!(
+                pair,
+                &[base, base + 1, base + 2, base, base + 2, base + 3][..],
+                "квад {} разложен неправильно (последовательные индексы?)",
+                q
+            );
+            quads += 1;
+        }
+    }
+    // 200 провинций у джиттер-сетки — заведомо больше нуля квадов.
+    assert!(quads > 0, "меши границ пусты");
+}
+
 #[test]
 fn highlight_mesh_matches_polygon_vertices() {
     let m = gen::generate(50, 42);

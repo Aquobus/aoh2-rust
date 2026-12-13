@@ -87,7 +87,14 @@ pub fn build(map: &GameMap) -> MapMeshes {
 
     let mut borders = Vec::new();
     for chunk in border_points.chunks(MAX_CHUNK_VERTS) {
-        let indices: Vec<u16> = (0..chunk.len() as u16).collect();
+        // Каждая четвёрка вершин — квад ребра границы: [a, b, b+n, a+n].
+        // Разбивка (0,1,2)+(0,2,3); последовательные индексы (3,4,5) вторым
+        // треугольником растянули бы серую полосу через соседние рёбра.
+        let mut indices: Vec<u16> = Vec::with_capacity(chunk.len() / 4 * 6);
+        for q in 0..chunk.len() / 4 {
+            let n = (q * 4) as u16;
+            indices.extend_from_slice(&[n, n + 1, n + 2, n, n + 2, n + 3]);
+        }
         let vertices = chunk
             .iter()
             .map(|pt| {
