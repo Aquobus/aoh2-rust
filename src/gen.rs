@@ -86,12 +86,7 @@ pub fn generate(count: usize, seed: u64) -> GameMap {
 
 /// Полигон Перрона точки seeds[i], обрезанный прямоугольником [0,width]×[0,height].
 fn clipping_polygon(seeds: &[[f32; 2]], i: usize, width: f32, height: f32) -> Vec<[f32; 2]> {
-    let mut poly: Vec<[f32; 2]> = vec![
-        [0.0, 0.0],
-        [width, 0.0],
-        [width, height],
-        [0.0, height],
-    ];
+    let mut poly: Vec<[f32; 2]> = vec![[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]];
 
     let si = seeds[i];
     // Сначала отбрасываем точки дальше половины расстояния до ближайших соседей,

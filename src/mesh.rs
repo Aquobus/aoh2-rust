@@ -90,7 +90,16 @@ pub fn build(map: &GameMap) -> MapMeshes {
         let indices: Vec<u16> = (0..chunk.len() as u16).collect();
         let vertices = chunk
             .iter()
-            .map(|pt| Vertex::new(pt[0], pt[1], 0.0, 0.0, 0.0, Color::new(0.92, 0.92, 0.92, 1.0)))
+            .map(|pt| {
+                Vertex::new(
+                    pt[0],
+                    pt[1],
+                    0.0,
+                    0.0,
+                    0.0,
+                    Color::new(0.92, 0.92, 0.92, 1.0),
+                )
+            })
             .collect();
         borders.push(Mesh {
             vertices,

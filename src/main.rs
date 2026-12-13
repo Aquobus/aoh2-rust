@@ -1,7 +1,4 @@
-mod gen;
-mod map;
-mod mesh;
-
+use aoh2_rust::{map, mesh};
 use macroquad::prelude::*;
 use std::path::PathBuf;
 
@@ -167,7 +164,9 @@ impl App {
         // Простой детерминированный ГПСЧ (LCG).
         let mut rng: u64 = 0x9E3779B97F4A7C15;
         let next_f = |rng: &mut u64| -> f32 {
-            *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((*rng >> 33) as f32) / ((u32::MAX) as f32)
         };
 
@@ -185,12 +184,26 @@ impl App {
             }
         }
         if bad_idx > 0 {
-            fail(&mut report, &mut ok, format!("меши: {} индексов вне диапазона вершин", bad_idx));
+            fail(
+                &mut report,
+                &mut ok,
+                format!("меши: {} индексов вне диапазона вершин", bad_idx),
+            );
         } else {
-            pass(&mut report, format!("меши: макс. чанк {} вершин, всего {} треугольников", max_chunk, total_tris));
+            pass(
+                &mut report,
+                format!(
+                    "меши: макс. чанк {} вершин, всего {} треугольников",
+                    max_chunk, total_tris
+                ),
+            );
         }
         if max_chunk > 65_535 {
-            fail(&mut report, &mut ok, format!("чанк {} вершин превышает лимит u16", max_chunk));
+            fail(
+                &mut report,
+                &mut ok,
+                format!("чанк {} вершин превышает лимит u16", max_chunk),
+            );
         }
 
         // 2. Round-trip камеры: world -> screen -> world.
@@ -198,15 +211,25 @@ impl App {
         let h = screen_height();
         let mut worst_rt = 0.0_f32;
         for _ in 0..200 {
-            let wp = vec2(next_f(&mut rng) * self.map.width, next_f(&mut rng) * self.map.height);
+            let wp = vec2(
+                next_f(&mut rng) * self.map.width,
+                next_f(&mut rng) * self.map.height,
+            );
             let sp = self.camera.world_to_screen(wp);
             let back = self.camera.screen_to_world(sp);
             worst_rt = worst_rt.max((back - wp).length());
         }
         if worst_rt > 0.5 {
-            fail(&mut report, &mut ok, format!("round-trip камеры: ошибка {:.2} world ед.", worst_rt));
+            fail(
+                &mut report,
+                &mut ok,
+                format!("round-trip камеры: ошибка {:.2} world ед.", worst_rt),
+            );
         } else {
-            pass(&mut report, format!("round-trip камеры: ошибка {:.4} world ед.", worst_rt));
+            pass(
+                &mut report,
+                format!("round-trip камеры: ошибка {:.4} world ед.", worst_rt),
+            );
         }
 
         // 3. Выбор: индекс против полного перебора (провинции не пересекаются).
@@ -216,9 +239,12 @@ impl App {
             let sp = vec2(next_f(&mut rng) * w, next_f(&mut rng) * h);
             let wp = self.camera.screen_to_world(sp);
             let indexed = self.index.province_at(wp.x, wp.y);
-            let brute = self.map.provinces.iter().find(|p| {
-                map::point_in_polygon(wp.x, wp.y, &p.points)
-            }).map(|p| p.id);
+            let brute = self
+                .map
+                .provinces
+                .iter()
+                .find(|p| map::point_in_polygon(wp.x, wp.y, &p.points))
+                .map(|p| p.id);
             pick_checked += 1;
             if indexed != brute {
                 pick_bad += 1;
@@ -229,9 +255,22 @@ impl App {
             }
         }
         if pick_bad > 0 {
-            fail(&mut report, &mut ok, format!("выбор: {} из {} точек не совпало с перебором", pick_bad, pick_checked));
+            fail(
+                &mut report,
+                &mut ok,
+                format!(
+                    "выбор: {} из {} точек не совпало с перебором",
+                    pick_bad, pick_checked
+                ),
+            );
         } else {
-            pass(&mut report, format!("выбор: {} случайных точек — совпало с перебором", pick_checked));
+            pass(
+                &mut report,
+                format!(
+                    "выбор: {} случайных точек — совпало с перебором",
+                    pick_checked
+                ),
+            );
         }
 
         // 4. Центроиди провинций должны попадать в свои провинции.
@@ -246,9 +285,22 @@ impl App {
             }
         }
         if centroid_bad > 0 {
-            fail(&mut report, &mut ok, format!("центроиды: {} провинций не находит свой центроид", centroid_bad));
+            fail(
+                &mut report,
+                &mut ok,
+                format!(
+                    "центроиды: {} провинций не находит свой центроид",
+                    centroid_bad
+                ),
+            );
         } else {
-            pass(&mut report, format!("центроиды: все {} провинций находятся по центру", self.map.provinces.len()));
+            pass(
+                &mut report,
+                format!(
+                    "центроиды: все {} провинций находятся по центру",
+                    self.map.provinces.len()
+                ),
+            );
         }
 
         // 5. Зум к курсору сохраняет точку под курсором.
@@ -262,12 +314,23 @@ impl App {
         self.camera.zoom = saved_zoom;
         self.camera.target = saved_target;
         if zoom_err > 0.5 {
-            fail(&mut report, &mut ok, format!("зум к курсору: смещение {:.2} world ед.", zoom_err));
+            fail(
+                &mut report,
+                &mut ok,
+                format!("зум к курсору: смещение {:.2} world ед.", zoom_err),
+            );
         } else {
-            pass(&mut report, format!("зум к курсору: смещение {:.4} world ед.", zoom_err));
+            pass(
+                &mut report,
+                format!("зум к курсору: смещение {:.4} world ед.", zoom_err),
+            );
         }
 
-        let summary = if ok { "SELFTEST: PASS" } else { "SELFTEST: FAIL" };
+        let summary = if ok {
+            "SELFTEST: PASS"
+        } else {
+            "SELFTEST: FAIL"
+        };
         println!("{}", summary);
         report.push(summary.to_string());
         let _ = std::fs::write("selftest.log", report.join("\n"));
@@ -319,10 +382,16 @@ impl App {
                 let h = 96.0;
                 let x = screen_width() - w - 16.0;
                 let y = 16.0;
-                draw_rectangle(x - 8.0, y - 8.0, w + 16.0, h + 16.0, Color::new(0.0, 0.0, 0.0, 0.55));
+                draw_rectangle(
+                    x - 8.0,
+                    y - 8.0,
+                    w + 16.0,
+                    h + 16.0,
+                    Color::new(0.0, 0.0, 0.0, 0.55),
+                );
                 draw_text(&p.name, x, y + 28.0, 30.0, WHITE);
                 draw_text(
-                    &format!("ID {}  |  центр ({:.0}, {:.0})", p.id, cx, cy),
+                    format!("ID {}  |  центр ({:.0}, {:.0})", p.id, cx, cy).as_str(),
                     x,
                     y + 62.0,
                     20.0,
@@ -340,7 +409,7 @@ impl App {
             GRAY,
         );
         draw_text(
-            &format!("FPS: {}", get_fps()),
+            format!("FPS: {}", get_fps()).as_str(),
             screen_width() - 90.0,
             screen_height() - 16.0,
             18.0,
@@ -362,10 +431,19 @@ async fn main() {
         Err(e) => eprintln!("Не удалось загрузить шрифт {:?}: {}", font_path, e),
     }
 
+    let args: Vec<String> = std::env::args().collect();
+
+    // Режим бенчмарков: замерить ключевые этапы, записать bench.log и выйти.
+    // До App::new, чтобы не мерить лишнее и не греять кэш чужой работой.
+    if args.iter().any(|a| a == "--bench") {
+        let report = aoh2_rust::bench::run(PROVINCES, SEED);
+        std::process::exit(if report.ok { 0 } else { 1 });
+    }
+
     let mut app = App::new();
 
     // Режим автотеста: прогнать проверки, записать selftest.log и выйти.
-    if std::env::args().any(|a| a == "--selftest") {
+    if args.iter().any(|a| a == "--selftest") {
         let ok = app.run_selftest();
         std::process::exit(if ok { 0 } else { 1 });
     }

@@ -78,10 +78,7 @@ impl GameMap {
         // Центр масс полигона + его площадь (для сортировки/отладки)
         let n = points.len();
         if n < 3 {
-            return (
-                points.first().copied().unwrap_or([0.0; 2]),
-                0.0,
-            );
+            return (points.first().copied().unwrap_or([0.0; 2]), 0.0);
         }
         let mut cx = 0.0;
         let mut cy = 0.0;
@@ -156,7 +153,11 @@ pub fn load_or_generate(path: &Path, provinces_count: usize, seed: u64) -> GameM
         if let Ok(data) = std::fs::read_to_string(path) {
             if let Ok(m) = ron::from_str::<GameMap>(&data) {
                 if !m.provinces.is_empty() {
-                    println!("Карта загружена: {} ({} провинций)", path.display(), m.provinces.len());
+                    println!(
+                        "Карта загружена: {} ({} провинций)",
+                        path.display(),
+                        m.provinces.len()
+                    );
                     return m;
                 }
             } else {
