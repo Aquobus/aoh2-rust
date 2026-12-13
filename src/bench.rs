@@ -92,14 +92,14 @@ pub fn run(provinces: usize, seed: u64) -> BenchReport {
     let t = Instant::now();
     let meshes = mesh::build(&m);
     let mesh_ms = t.elapsed().as_millis();
-    let chunks = meshes.fills.len() + meshes.borders.len();
+    let tiles = meshes.fills.len() + meshes.borders.len();
     check(
         &mut lines,
         &mut ok,
         mesh_ms <= MESH_MS_MAX,
         format!(
-            "построение мешей: {} мс, {} чанков (порог {})",
-            mesh_ms, chunks, MESH_MS_MAX
+            "построение мешей: {} мс, {} тайлов (порог {})",
+            mesh_ms, tiles, MESH_MS_MAX
         ),
     );
 
@@ -117,7 +117,7 @@ pub fn run(provinces: usize, seed: u64) -> BenchReport {
     for _ in 0..PICK_SAMPLES {
         let x = next_f() * m.width;
         let y = next_f() * m.height;
-        if index.province_at(x, y).is_some() {
+        if index.province_at(&m, x, y).is_some() {
             hits += 1;
         }
     }

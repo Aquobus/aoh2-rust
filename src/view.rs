@@ -39,6 +39,16 @@ pub fn visible_world(zoom: Vec2) -> Vec2 {
     vec2(2.0 / zoom.x, 2.0 / zoom.y)
 }
 
+/// Прямоугольник [minx, miny, maxx, maxy] по двум углам (порядок не важен).
+pub fn visible_rect(corner_a: Vec2, corner_b: Vec2) -> [f32; 4] {
+    [
+        corner_a.x.min(corner_b.x),
+        corner_a.y.min(corner_b.y),
+        corner_a.x.max(corner_b.x),
+        corner_a.y.max(corner_b.y),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +104,13 @@ mod tests {
         let near = visible_world(zoom_for_scale(fit, SCREEN));
         let far = visible_world(zoom_for_scale(fit * 0.5, SCREEN));
         assert!(far.x > near.x && far.y > near.y);
+    }
+
+    #[test]
+    fn visible_rect_normalizes_corners() {
+        let a = visible_rect(vec2(100.0, 50.0), vec2(-20.0, 300.0));
+        assert_eq!(a, [-20.0, 50.0, 100.0, 300.0]);
+        let b = visible_rect(vec2(0.0, 0.0), vec2(10.0, 10.0));
+        assert_eq!(b, [0.0, 0.0, 10.0, 10.0]);
     }
 }

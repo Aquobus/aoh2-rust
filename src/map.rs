@@ -21,14 +21,15 @@ pub struct GameMap {
 }
 
 /// Равномерная сетка для быстрого поиска провинции под курсором.
+/// Геометрию не хранит: слоты ссылаются на `GameMap::provinces`,
+/// поэтому индекс валиден, пока карта не изменялась.
 pub struct MapIndex {
     cell_size: f32,
     cells_w: usize,
     cells_h: usize,
     /// cell -> список id провинций, чей bbox пересекает ячейку
     cell_provinces: Vec<Vec<u32>>,
-    provinces: Vec<Province>,
-    /// id -> позиция в `provinces` (иначе поиск был бы O(n) на каждого кандидата)
+    /// id -> позиция в `GameMap::provinces` (иначе поиск был бы O(n) на кандидата)
     slot_by_id: HashMap<u32, usize>,
 }
 
@@ -68,7 +69,6 @@ impl GameMap {
             cells_w,
             cells_h,
             cell_provinces,
-            provinces: self.provinces.clone(),
             slot_by_id,
         }
     }
@@ -109,7 +109,8 @@ impl GameMap {
 
 impl MapIndex {
     /// Возвращает id провинции под точкой или None.
-    pub fn province_at(&self, x: f32, y: f32) -> Option<u32> {
+    /// `map` — та же карта, для которой строился индекс.
+    pub fn province_at(&self, map: &GameMap, x: f32, y: f32) -> Option<u32> {
         if x < 0.0 || y < 0.0 {
             return None;
         }
@@ -122,7 +123,7 @@ impl MapIndex {
         // последняя добавленная — сверху по порядку отрисовки
         for &id in ids.iter().rev() {
             if let Some(&slot) = self.slot_by_id.get(&id) {
-                let p = &self.provinces[slot];
+                let p = &map.provinces[slot];
                 if point_in_polygon(x, y, &p.points) {
                     return Some(p.id);
                 }

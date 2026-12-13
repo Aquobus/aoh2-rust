@@ -116,7 +116,7 @@ fn index_pick_matches_brute_force_on_random_points() {
         // Точки и внутри карты, и вокруг неё (проверка отказов за границей).
         let x = (rng.next_f32() * 1.2 - 0.1) * m.width;
         let y = (rng.next_f32() * 1.2 - 0.1) * m.height;
-        let indexed = index.province_at(x, y);
+        let indexed = index.province_at(&m, x, y);
         let brute = if x >= 0.0 && y >= 0.0 && x < m.width && y < m.height {
             brute_force_at(&m, x, y)
         } else {
@@ -148,7 +148,7 @@ fn every_centroid_picks_its_own_province() {
             continue;
         }
         assert_eq!(
-            index.province_at(c[0], c[1]),
+            index.province_at(&m, c[0], c[1]),
             Some(p.id),
             "центроид провинции {} не выбирает её саму",
             p.id
@@ -160,10 +160,10 @@ fn every_centroid_picks_its_own_province() {
 fn points_outside_map_return_none() {
     let m = gen::generate(100, 42);
     let index = m.index();
-    assert_eq!(index.province_at(-1.0, -1.0), None);
-    assert_eq!(index.province_at(-1.0, 10.0), None);
-    assert_eq!(index.province_at(m.width + 1.0, 10.0), None);
-    assert_eq!(index.province_at(10.0, m.height + 1.0), None);
+    assert_eq!(index.province_at(&m, -1.0, -1.0), None);
+    assert_eq!(index.province_at(&m, -1.0, 10.0), None);
+    assert_eq!(index.province_at(&m, m.width + 1.0, 10.0), None);
+    assert_eq!(index.province_at(&m, 10.0, m.height + 1.0), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +182,8 @@ fn mesh_chunks_fit_u16_indices() {
     assert!(!meshes.borders.is_empty());
 
     let mut total_tris = 0usize;
-    for chunk in meshes.fills.iter() {
+    for tile in &meshes.fills {
+        let chunk = &tile.mesh;
         assert!(
             chunk.vertices.len() <= 65_535,
             "чанк заливки на {} вершин превышает лимит u16-индексов",
@@ -199,7 +200,8 @@ fn mesh_chunks_fit_u16_indices() {
             );
         }
     }
-    for chunk in meshes.borders.iter() {
+    for tile in &meshes.borders {
+        let chunk = &tile.mesh;
         assert!(
             chunk.vertices.len() <= 65_535,
             "чанк границ на {} вершин превышает лимит u16-индексов",
@@ -232,7 +234,8 @@ fn border_mesh_quads_triangulated_correctly() {
     let meshes = mesh::build(&m);
 
     let mut quads = 0usize;
-    for chunk in &meshes.borders {
+    for tile in &meshes.borders {
+        let chunk = &tile.mesh;
         let n = chunk.vertices.len();
         assert_eq!(n % 4, 0, "вершин границ должно быть кратно 4 (квады)");
         assert_eq!(
@@ -255,6 +258,177 @@ fn border_mesh_quads_triangulated_correctly() {
     assert!(quads > 0, "меши границ пусты");
 }
 
+/// Culling не должен терять видимую геометрию: если bbox примитива пересекает
+/// видимую область, примитив обязан присутствовать хотя бы в одном из
+/// выбранных для отрисовки тайлов.
+#[test]
+fn culling_keeps_all_visible_triangles() {
+    use std::collections::HashSet;
+
+    fn tri_key(t: &[macroquad::models::Vertex]) -> [u32; 6] {
+        [
+            t[0].position.x.to_bits(),
+            t[0].position.y.to_bits(),
+            t[1].position.x.to_bits(),
+            t[1].position.y.to_bits(),
+            t[2].position.x.to_bits(),
+            t[2].position.y.to_bits(),
+        ]
+    }
+
+    let m = gen::generate(300, 42);
+    let meshes = mesh::build(&m);
+
+    // Эталон: все треугольники заливки с их bbox.
+    let mut expected: Vec<([f32; 4], [u32; 6])> = Vec::new();
+    for tile in &meshes.fills {
+        let verts = &tile.mesh.vertices;
+        assert_eq!(verts.len() % 3, 0, "вершины заливки должны идти тройками");
+        for t in verts.chunks(3) {
+            let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for v in t {
+                b[0] = b[0].min(v.position.x);
+                b[1] = b[1].min(v.position.y);
+                b[2] = b[2].max(v.position.x);
+                b[3] = b[3].max(v.position.y);
+            }
+            expected.push((b, tri_key(t)));
+        }
+    }
+    assert!(!expected.is_empty());
+
+    let mut rng = Lcg::new(0xC0FFEE);
+    let mut rects: Vec<[f32; 4]> = vec![
+        [0.0, 0.0, m.width, m.height], // вся карта
+        [0.0, 0.0, 50.0, 50.0],        // угол
+        [m.width - 50.0, m.height - 50.0, m.width, m.height],
+        [
+            m.width * 0.5 - 200.0,
+            m.height * 0.5 - 100.0,
+            m.width * 0.5 + 200.0,
+            m.height * 0.5 + 100.0,
+        ],
+    ];
+    for _ in 0..8 {
+        let w = 100.0 + rng.next_f32() * 600.0;
+        let h = 80.0 + rng.next_f32() * 400.0;
+        let x = rng.next_f32() * (m.width - w);
+        let y = rng.next_f32() * (m.height - h);
+        rects.push([x, y, x + w, y + h]);
+    }
+
+    for rect in rects {
+        let selected: Vec<&mesh::TileMesh> = meshes
+            .fills
+            .iter()
+            .filter(|t| mesh::bounds_intersect(t.bounds, rect))
+            .collect();
+        assert!(
+            !selected.is_empty(),
+            "видимый прямоугольник {:?} без тайлов",
+            rect
+        );
+        let present: HashSet<[u32; 6]> = selected
+            .iter()
+            .flat_map(|t| t.mesh.vertices.chunks(3))
+            .map(tri_key)
+            .collect();
+        let mut lost = 0usize;
+        let mut visible = 0usize;
+        for (bbox, key) in &expected {
+            if !mesh::bounds_intersect(*bbox, rect) {
+                continue;
+            }
+            visible += 1;
+            if !present.contains(key) {
+                lost += 1;
+            }
+        }
+        assert_eq!(
+            lost, 0,
+            "в области {:?} потеряно {} из {} видимых треугольников",
+            rect, lost, visible
+        );
+    }
+}
+
+/// Разбивка заливок по тайлам не должна терять треугольники: каждый
+/// треугольник эталонной триангуляции (earcutr напрямую) обязан встречаться
+/// хотя бы в одном тайле — побитово теми же координатами.
+#[test]
+fn tile_meshes_preserve_all_triangles() {
+    use std::collections::HashSet;
+
+    fn vertex_key(v: &macroquad::models::Vertex) -> [u32; 2] {
+        [v.position.x.to_bits(), v.position.y.to_bits()]
+    }
+    fn tri_key(a: [u32; 2], b: [u32; 2], c: [u32; 2]) -> [u32; 6] {
+        [a[0], a[1], b[0], b[1], c[0], c[1]]
+    }
+
+    let m = gen::generate(300, 42);
+    let meshes = mesh::build(&m);
+
+    // Что реально есть в тайлах.
+    let mut present: HashSet<[u32; 6]> = HashSet::new();
+    for tile in &meshes.fills {
+        let verts = &tile.mesh.vertices;
+        assert_eq!(verts.len() % 3, 0, "вершины заливки должны идти тройками");
+        for tri in verts.chunks(3) {
+            present.insert(tri_key(
+                vertex_key(&tri[0]),
+                vertex_key(&tri[1]),
+                vertex_key(&tri[2]),
+            ));
+        }
+    }
+
+    // Эталон: триангулируем каждую провинцию независимо от mesh::build.
+    let mut expected = 0usize;
+    let mut missing = 0usize;
+    for p in &m.provinces {
+        let flat: Vec<f32> = p.points.iter().flat_map(|q| [q[0], q[1]]).collect();
+        let idx = earcutr::earcut::<f32>(&flat, &[], 2).unwrap_or_default();
+        for tri in idx.chunks(3) {
+            expected += 1;
+            let mut key = [0u32; 6];
+            for (k, &vi) in tri.iter().enumerate() {
+                key[k * 2] = flat[vi * 2].to_bits();
+                key[k * 2 + 1] = flat[vi * 2 + 1].to_bits();
+            }
+            if !present.contains(&key) {
+                missing += 1;
+            }
+        }
+    }
+    assert!(expected > 0);
+    assert_eq!(
+        missing, 0,
+        "{} из {} треугольников потеряны при разбивке по тайлам",
+        missing, expected
+    );
+}
+
+#[test]
+fn bounds_intersect_basic_cases() {
+    let a = [0.0, 0.0, 10.0, 10.0];
+    assert!(
+        mesh::bounds_intersect(a, [5.0, 5.0, 15.0, 15.0]),
+        "пересечение"
+    );
+    assert!(
+        mesh::bounds_intersect(a, [10.0, 10.0, 20.0, 20.0]),
+        "касание углом"
+    );
+    assert!(mesh::bounds_intersect(a, [-5.0, -5.0, 1.0, 1.0]));
+    assert!(
+        !mesh::bounds_intersect(a, [11.0, 0.0, 20.0, 10.0]),
+        "справа"
+    );
+    assert!(!mesh::bounds_intersect(a, [0.0, 11.0, 10.0, 20.0]), "снизу");
+    assert!(!mesh::bounds_intersect(a, [-5.0, -5.0, -1.0, -1.0]));
+}
+
 #[test]
 fn highlight_mesh_matches_polygon_vertices() {
     let m = gen::generate(50, 42);
@@ -268,6 +442,51 @@ fn highlight_mesh_matches_polygon_vertices() {
 // ---------------------------------------------------------------------------
 // Сериализация
 // ---------------------------------------------------------------------------
+
+#[test]
+fn load_or_generate_reads_saved_map() {
+    let dir = std::env::temp_dir().join(format!("aoh2_rust_load_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("создание временной папки");
+    let path = dir.join("map.ron");
+    let m = gen::generate(80, 11);
+    let s = ron::ser::to_string_pretty(&m, ron::ser::PrettyConfig::default())
+        .expect("сериализация карты");
+    std::fs::write(&path, s).expect("запись карты");
+
+    // Параметры генерации другие — но файл есть, должна загрузиться именно карта из него.
+    let loaded = map::load_or_generate(&path, 500, 1);
+    assert_eq!(
+        loaded.provinces.len(),
+        m.provinces.len(),
+        "должна загрузиться сохранённая карта, а не сгенерироваться заново"
+    );
+    assert_eq!(loaded.provinces[0].id, m.provinces[0].id);
+    assert_eq!(loaded.provinces[0].points, m.provinces[0].points);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_or_generate_recovers_from_corrupt_file() {
+    let dir = std::env::temp_dir().join(format!("aoh2_rust_corrupt_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("создание временной папки");
+    let path = dir.join("map.ron");
+    std::fs::write(&path, "это точно не RON-карта").expect("запись мусора");
+
+    let m = map::load_or_generate(&path, 60, 5);
+    assert_eq!(
+        m.provinces.len(),
+        60,
+        "повреждённый файл должен заменяться сгенерированной картой"
+    );
+    let rewritten = std::fs::read_to_string(&path).expect("файл перезаписан");
+    assert!(
+        ron::from_str::<map::GameMap>(&rewritten).is_ok(),
+        "после восстановления файл должен быть валидным RON"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn ron_roundtrip_preserves_map() {

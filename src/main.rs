@@ -53,24 +53,37 @@ struct App {
 const MIN_SCALE_FACTOR: f32 = 0.5;
 const MAX_SCALE_FACTOR: f32 = 64.0;
 
-impl App {
-    fn new() -> Self {
-        let path = asset_path(MAP_FILE);
-        let m = map::load_or_generate(&path, PROVINCES, SEED);
-        let meshes = mesh::build(&m);
-        let index = m.index();
+/// Результат фоновой загрузки: всё, что нужно для игры, кроме окна и ввода.
+struct LoadedAssets {
+    map: map::GameMap,
+    index: map::MapIndex,
+    meshes: mesh::MapMeshes,
+}
 
+/// Загрузка/генерация карты и построение производных структур.
+/// Это чистый CPU-код без обращений к GPU, поэтому вызывается в отдельном
+/// потоке, чтобы тяжёлая работа не блокировала главный поток (§3 AGENTS.md).
+fn load_assets() -> LoadedAssets {
+    let path = asset_path(MAP_FILE);
+    let map = map::load_or_generate(&path, PROVINCES, SEED);
+    let meshes = mesh::build(&map);
+    let index = map.index();
+    LoadedAssets { map, index, meshes }
+}
+
+impl App {
+    fn from_assets(assets: LoadedAssets) -> Self {
         let screen = vec2(screen_width(), screen_height());
-        let scale = view::fit_scale(vec2(m.width, m.height), screen);
+        let scale = view::fit_scale(vec2(assets.map.width, assets.map.height), screen);
         let camera = Camera2D {
             zoom: view::zoom_for_scale(scale, screen),
-            target: vec2(m.width * 0.5, m.height * 0.5),
+            target: vec2(assets.map.width * 0.5, assets.map.height * 0.5),
             ..Default::default()
         };
         Self {
-            map: m,
-            index,
-            meshes,
+            map: assets.map,
+            index: assets.index,
+            meshes: assets.meshes,
             camera,
             scale,
             last_screen: screen,
@@ -156,7 +169,7 @@ impl App {
 
         // Наведение и выбор провинции.
         let world = self.camera.screen_to_world(mouse);
-        let under = self.index.province_at(world.x, world.y);
+        let under = self.index.province_at(&self.map, world.x, world.y);
         self.hovered = under;
 
         if is_mouse_button_pressed(MouseButton::Left) {
@@ -198,7 +211,8 @@ impl App {
         let mut max_indices = 0usize;
         let mut total_tris = 0usize;
         let mut bad_idx = 0usize;
-        for m in self.meshes.fills.iter().chain(self.meshes.borders.iter()) {
+        for tile in self.meshes.fills.iter().chain(self.meshes.borders.iter()) {
+            let m = &tile.mesh;
             max_chunk = max_chunk.max(m.vertices.len());
             max_indices = max_indices.max(m.indices.len());
             total_tris += m.indices.len() / 3;
@@ -218,8 +232,10 @@ impl App {
             pass(
                 &mut report,
                 format!(
-                    "меши: макс. чанк {} вершин, всего {} треугольников",
-                    max_chunk, total_tris
+                    "меши: макс. чанк {} вершин, всего {} треугольников, {} тайлов",
+                    max_chunk,
+                    total_tris,
+                    self.meshes.fills.len() + self.meshes.borders.len()
                 ),
             );
         }
@@ -266,7 +282,7 @@ impl App {
         for _ in 0..300 {
             let sp = vec2(next_f(&mut rng) * w, next_f(&mut rng) * h);
             let wp = self.camera.screen_to_world(sp);
-            let indexed = self.index.province_at(wp.x, wp.y);
+            let indexed = self.index.province_at(&self.map, wp.x, wp.y);
             let brute = self
                 .map
                 .provinces
@@ -308,7 +324,7 @@ impl App {
             if area <= 0.0 {
                 continue;
             }
-            if self.index.province_at(c[0], c[1]) != Some(p.id) {
+            if self.index.province_at(&self.map, c[0], c[1]) != Some(p.id) {
                 centroid_bad += 1;
             }
         }
@@ -402,13 +418,24 @@ impl App {
         clear_background(Color::new(0.04, 0.05, 0.08, 1.0));
         set_camera(&self.camera);
 
+        // Видимая область мира — рисуем только пересекающиеся тайлы.
+        let tl = self.camera.screen_to_world(vec2(0.0, 0.0));
+        let br = self
+            .camera
+            .screen_to_world(vec2(screen_width(), screen_height()));
+        let vis = view::visible_rect(tl, br);
+
         // Заполнение провинций.
-        for chunk in &self.meshes.fills {
-            draw_mesh(chunk);
+        for tile in &self.meshes.fills {
+            if mesh::bounds_intersect(tile.bounds, vis) {
+                draw_mesh(&tile.mesh);
+            }
         }
         // Границы.
-        for chunk in &self.meshes.borders {
-            draw_mesh(chunk);
+        for tile in &self.meshes.borders {
+            if mesh::bounds_intersect(tile.bounds, vis) {
+                draw_mesh(&tile.mesh);
+            }
         }
 
         // Подсветка наведения.
@@ -496,24 +523,71 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // Режим бенчмарков: замерить ключевые этапы, записать bench.log и выйти.
-    // До App::new, чтобы не мерить лишнее и не греять кэш чужой работой.
+    // До загрузки игры, чтобы не мерить лишнее и не греть кэш чужой работой.
     if args.iter().any(|a| a == "--bench") {
         let report = aoh2_rust::bench::run(PROVINCES, SEED);
         std::process::exit(if report.ok { 0 } else { 1 });
     }
 
-    let mut app = App::new();
-
-    // Режим автотеста: прогнать проверки, записать selftest.log и выйти.
+    // Режим автотеста: карту грузим синхронно (проверки не должны ждать
+    // кадров анимации), прогоняем проверки, пишем selftest.log и выходим.
     if args.iter().any(|a| a == "--selftest") {
+        let mut app = App::from_assets(load_assets());
         let ok = app.run_selftest();
         std::process::exit(if ok { 0 } else { 1 });
     }
 
+    // Обычный запуск: тяжёлую загрузку — в фоновый поток, окно показывает
+    // экран прогресса и остаётся отзывчивым.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Если приёмник уже закрыт — это не ошибка, просто некому отдать.
+        let _ = tx.send(load_assets());
+    });
+    let mut stage = Stage::Loading {
+        rx,
+        since: std::time::Instant::now(),
+    };
+
     loop {
-        let dt = get_frame_time();
-        app.update(dt);
-        app.draw();
+        match &mut stage {
+            Stage::Loading { rx, since } => {
+                draw_loading(since.elapsed().as_secs_f32());
+                if let Ok(assets) = rx.try_recv() {
+                    stage = Stage::Ready(Box::new(App::from_assets(assets)));
+                }
+            }
+            Stage::Ready(app) => {
+                let dt = get_frame_time();
+                app.update(dt);
+                app.draw();
+            }
+        }
         next_frame().await
+    }
+}
+
+/// Стадия запуска приложения: асинхронная загрузка карты или уже готовая игра.
+enum Stage {
+    Loading {
+        rx: std::sync::mpsc::Receiver<LoadedAssets>,
+        since: std::time::Instant,
+    },
+    Ready(Box<App>),
+}
+
+/// Экран прогресса, пока фоновый поток грузит/генерирует карту.
+fn draw_loading(elapsed: f32) {
+    clear_background(Color::new(0.04, 0.05, 0.08, 1.0));
+    let w = screen_width();
+    let h = screen_height();
+    let text = "Загрузка карты";
+    let font_size = 30.0;
+    let dims = measure_text(text, None, font_size as u16, 1.0);
+    draw_text(text, (w - dims.width) * 0.5, h * 0.5, font_size, LIGHTGRAY);
+    // Анимированные точки — простой индикатор, что работа идёт.
+    let dots = ".".repeat((elapsed * 2.0) as usize % 4);
+    if !dots.is_empty() {
+        draw_text(&dots, (w + dims.width) * 0.5, h * 0.5, font_size, LIGHTGRAY);
     }
 }
