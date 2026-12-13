@@ -63,13 +63,15 @@ pub fn generate(count: usize, seed: u64) -> GameMap {
     // --- для каждой точки строим полигон Перрона ---
     let mut provinces = Vec::with_capacity(seeds.len());
     for i in 0..seeds.len() {
-        let poly = clipping_polygon(&seeds, i, width, height);
+        let poly = clipping_polygon(&seeds, i, width, height, cols, rows);
         if poly.len() < 3 {
             continue;
         }
         let color = palette[(rng.next_u64() as usize) % palette.len()];
         let name = make_name(&mut rng, i);
         provinces.push(Province {
+            holes: vec![],
+            parts: vec![],
             id: i as u32,
             name,
             color,
@@ -84,50 +86,91 @@ pub fn generate(count: usize, seed: u64) -> GameMap {
     }
 }
 
+// Семена лежат внутри своих ячеек. За пределами просмотренного квадрата
+// расстояние не меньше radius * min(cell_w,cell_h), даже при джиттере.
+fn nearest_seeds(
+    seeds: &[[f32; 2]],
+    i: usize,
+    cols: usize,
+    rows: usize,
+    width: f32,
+    height: f32,
+) -> Vec<(f32, usize, [f32; 2])> {
+    let (x, y) = (i % cols, i / cols);
+    let cell = (width / cols as f32).min(height / rows as f32);
+    let mut candidates = Vec::with_capacity(64);
+    for radius in 1..=cols.max(rows) {
+        for row in y.saturating_sub(radius)..=(y + radius).min(rows - 1) {
+            for col in x.saturating_sub(radius)..=(x + radius).min(cols - 1) {
+                if row.abs_diff(y).max(col.abs_diff(x)) != radius {
+                    continue;
+                }
+                let j = row * cols + col;
+                if let Some(&[a, b]) = seeds.get(j) {
+                    let dx = a - seeds[i][0];
+                    let dy = b - seeds[i][1];
+                    candidates.push((dx * dx + dy * dy, j, [a, b]));
+                }
+            }
+        }
+        if candidates.len() >= 16 {
+            candidates.select_nth_unstable_by(15, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            candidates.truncate(16);
+            if candidates[15].0 < (cell * radius as f32).powi(2) {
+                break;
+            }
+        }
+    }
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    candidates
+}
+
 /// Полигон Перрона точки seeds[i], обрезанный прямоугольником [0,width]×[0,height].
-fn clipping_polygon(seeds: &[[f32; 2]], i: usize, width: f32, height: f32) -> Vec<[f32; 2]> {
-    let mut poly: Vec<[f32; 2]> = vec![[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]];
+fn clipping_polygon(
+    seeds: &[[f32; 2]],
+    i: usize,
+    width: f32,
+    height: f32,
+    cols: usize,
+    rows: usize,
+) -> Vec<[f32; 2]> {
+    // Round only the final vertices: independently clipped tiny edges must
+    // coincide even far from the origin on dense maps.
+    let nearest = nearest_seeds(seeds, i, cols, rows, width, height);
+    let (width, height) = (width as f64, height as f64);
+    let mut poly: Vec<[f64; 2]> = vec![[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]];
 
-    let si = seeds[i];
-    // Сначала отбрасываем точки дальше половины расстояния до ближайших соседей,
-    // чтобы не резать полуплоскостями заведомо далёких точек (оптимизация + точность).
-    let mut nearest: Vec<(f32, usize, [f32; 2])> = seeds
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| *j != i)
-        .map(|(j, p)| {
-            let dx = p[0] - si[0];
-            let dy = p[1] - si[1];
-            (dx * dx + dy * dy, j, *p)
-        })
-        .collect();
-    // total_cmp — полный порядок без паники на NaN (данные внешние, доверять нельзя).
-    nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Берём только K ближайших соседей — их полуплоскостей достаточно
-    // для точного полигона Перрона и это сильно быстрее на 2000 точек.
-    let k = nearest.len().min(16);
-
-    for &(_, _, sj) in nearest.iter().take(k) {
+    let si = seeds[i].map(f64::from);
+    for (_, _, point) in nearest {
+        let sj = point.map(f64::from);
         // Полуплоскость: ближе к si чем sj => 2*(sj-si)·p <= |sj|²-|si|²
         let a = 2.0 * (sj[0] - si[0]);
         let b = 2.0 * (sj[1] - si[1]);
         let c = sj[0] * sj[0] + sj[1] * sj[1] - si[0] * si[0] - si[1] * si[1];
         poly = clip_halfplane(&poly, a, b, c);
         if poly.is_empty() {
-            return poly;
+            return vec![];
         }
     }
-    poly
+    let mut result: Vec<_> = poly
+        .into_iter()
+        .map(|point| point.map(|x| x as f32))
+        .collect();
+    result.dedup();
+    if result.len() > 1 && result.first() == result.last() {
+        result.pop();
+    }
+    result
 }
 
 /// Обрезает полигон полуплоскостью a·x + b·y <= c (Sutherland–Hodgman).
-fn clip_halfplane(poly: &[[f32; 2]], a: f32, b: f32, c: f32) -> Vec<[f32; 2]> {
+fn clip_halfplane(poly: &[[f64; 2]], a: f64, b: f64, c: f64) -> Vec<[f64; 2]> {
     let n = poly.len();
     if n == 0 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(n);
-    let eps = 1e-4;
+    let eps = 1e-10;
     let mut prev = poly[n - 1];
     let mut prev_in = a * prev[0] + b * prev[1] - c <= eps;
     for cur in poly.iter() {
@@ -151,14 +194,14 @@ fn clip_halfplane(poly: &[[f32; 2]], a: f32, b: f32, c: f32) -> Vec<[f32; 2]> {
 }
 
 fn intersect(
-    p0: [f32; 2],
+    p0: [f64; 2],
     _in0: bool,
-    p1: [f32; 2],
+    p1: [f64; 2],
     _in1: bool,
-    a: f32,
-    b: f32,
-    c: f32,
-) -> Option<[f32; 2]> {
+    a: f64,
+    b: f64,
+    c: f64,
+) -> Option<[f64; 2]> {
     let d0 = a * p0[0] + b * p0[1] - c;
     let d1 = a * p1[0] + b * p1[1] - c;
     let denom = d0 - d1;
@@ -212,4 +255,41 @@ fn make_name(rng: &mut Rng, i: usize) -> String {
         _ => String::new(),
     };
     format!("{}{}{} #{}", a, b, suffix, i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn grid_search_matches_all_pairs() {
+        let mut rng = Rng::new(777);
+        for (cols, rows, empty) in [(2, 2, 1), (13, 8, 7), (33, 16, 0)] {
+            let points: Vec<_> = (0..cols * rows - empty)
+                .map(|i| {
+                    [
+                        (i % cols) as f32 + rng.next_f32(),
+                        (i / cols) as f32 + rng.next_f32(),
+                    ]
+                })
+                .collect();
+            for (i, p) in points.iter().enumerate() {
+                let mut all: Vec<_> = points
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| i != *j)
+                    .map(|(j, &q)| {
+                        let dx = q[0] - p[0];
+                        let dy = q[1] - p[1];
+                        (dx * dx + dy * dy, j, q)
+                    })
+                    .collect();
+                all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                all.truncate(16);
+                assert_eq!(
+                    nearest_seeds(&points, i, cols, rows, cols as f32, rows as f32),
+                    all
+                );
+            }
+        }
+    }
 }

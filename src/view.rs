@@ -49,6 +49,52 @@ pub fn visible_rect(corner_a: Vec2, corner_b: Vec2) -> [f32; 4] {
     ]
 }
 
+/// Стандартный шаг колеса Windows (`WHEEL_DELTA`). miniquad на Windows отдаёт
+/// из `WM_MOUSEWHEEL` именно эти единицы (±120 за щелчок), а не «один щелчок»,
+/// поэтому сырое значение нельзя подставлять в формулу зума напрямую.
+pub const WHEEL_NOTCH: f32 = 120.0;
+
+/// Во сколько раз меняется масштаб за один щелчок колеса.
+/// 1.15 — примерно как в картографических приложениях: заметно, но плавно.
+pub const ZOOM_PER_NOTCH: f32 = 1.15;
+
+/// Переводит сырое значение `mouse_wheel()` в деления колеса.
+/// Дробные значения (тачпады, точные колёса) остаются дробными — зум
+/// получается плавнее, чем при округлении.
+pub fn wheel_notches(raw: f32) -> f32 {
+    raw / WHEEL_NOTCH
+}
+
+/// Масштаб после прокрутки на `notches` делений. Положительное значение —
+/// прокрутка вверх, то есть приближение.
+pub fn scale_after_wheel(scale: f32, notches: f32) -> f32 {
+    scale * ZOOM_PER_NOTCH.powf(notches)
+}
+
+/// Доля пути к целевому масштабу за кадр `dt`: экспоненциальная сходимость,
+/// не зависящая от FPS. `tau` — характерное время в секундах.
+pub fn smoothing_factor(dt: f32, tau: f32) -> f32 {
+    if tau <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (-dt / tau).exp()
+}
+
+/// Return the horizontal copies intersecting the camera, excluding an
+/// exactly touching edge. Coordinates stay near the origin while panning.
+pub fn visible_copies(left: f32, right: f32, width: f32) -> std::ops::Range<i32> {
+    (left / width).floor() as i32..(right / width).ceil() as i32
+}
+
+pub fn wrap_x(x: f32, width: f32) -> f32 {
+    let wrapped = x.rem_euclid(width);
+    if wrapped >= width {
+        0.
+    } else {
+        wrapped
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +158,64 @@ mod tests {
         assert_eq!(a, [-20.0, 50.0, 100.0, 300.0]);
         let b = visible_rect(vec2(0.0, 0.0), vec2(10.0, 10.0));
         assert_eq!(b, [0.0, 0.0, 10.0, 10.0]);
+    }
+
+    /// Регрессия: сырое значение `mouse_wheel()` на Windows — ±120 за щелчок.
+    /// Раньше оно уходило прямо в `exp(-delta * 0.1)`, то есть exp(±12):
+    /// один щелчок мгновенно упирал масштаб в предел («либо 100%, либо 0»).
+    #[test]
+    fn raw_wheel_delta_does_not_collapse_zoom() {
+        let mut scale = 1.0_f32;
+        for _ in 0..3 {
+            scale = scale_after_wheel(scale, wheel_notches(-120.0));
+        }
+        assert!(
+            scale > 0.5 && scale < 1.0,
+            "три щелчка колеса обрушили масштаб до {:.4}",
+            scale
+        );
+
+        let mut up = 1.0_f32;
+        for _ in 0..3 {
+            up = scale_after_wheel(up, wheel_notches(120.0));
+        }
+        assert!(
+            up > 1.0 && up < 2.0,
+            "три щелчка вверх увели масштаб до {:.4}",
+            up
+        );
+    }
+
+    #[test]
+    fn wheel_notches_normalizes_units() {
+        assert_eq!(wheel_notches(120.0), 1.0);
+        assert_eq!(wheel_notches(-120.0), -1.0);
+        assert_eq!(wheel_notches(0.0), 0.0);
+        // Точные колёса/тачпады присылают доли деления.
+        assert!((wheel_notches(30.0) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_per_notch_is_gentle_and_reversible() {
+        let s = 1.0;
+        let out = scale_after_wheel(s, -1.0);
+        assert!(
+            out < s && out > s * 0.8,
+            "один щелчок меняет масштаб на {:.1}% — слишком резко",
+            (1.0 - out) * 100.0
+        );
+        // Прокрутка вперёд-назад возвращает исходный масштаб.
+        assert!((scale_after_wheel(out, 1.0) - s).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smoothing_converges_without_overshoot() {
+        // При любом dt доля пути в [0, 1) — нет перелёта и нет нуля.
+        for dt in [0.004_f32, 0.016, 0.1, 0.5] {
+            let k = smoothing_factor(dt, 0.08);
+            assert!(k > 0.0 && k < 1.0, "dt {}: доля {:.3}", dt, k);
+        }
+        assert!(smoothing_factor(1.0, 0.08) > 0.999);
+        assert_eq!(smoothing_factor(0.016, 0.0), 1.0);
     }
 }
