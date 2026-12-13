@@ -101,7 +101,8 @@ fn clipping_polygon(seeds: &[[f32; 2]], i: usize, width: f32, height: f32) -> Ve
             (dx * dx + dy * dy, j, *p)
         })
         .collect();
-    nearest.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    // total_cmp — полный порядок без паники на NaN (данные внешние, доверять нельзя).
+    nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Берём только K ближайших соседей — их полуплоскостей достаточно
     // для точного полигона Перрона и это сильно быстрее на 2000 точек.
     let k = nearest.len().min(16);
