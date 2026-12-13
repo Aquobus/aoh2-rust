@@ -1,0 +1,379 @@
+mod gen;
+mod map;
+mod mesh;
+
+use macroquad::prelude::*;
+use std::path::PathBuf;
+
+const MAP_FILE: &str = "assets/map.ron";
+const FONT_FILE: &str = "assets/PTSans-Regular.ttf";
+const PROVINCES: usize = 2000;
+const SEED: u64 = 42;
+
+/// Путь к файлу относительно исполняемого файла (exe в target/... — там нет assets/).
+fn asset_path(rel: &str) -> PathBuf {
+    let p = PathBuf::from(rel);
+    if p.exists() {
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    p
+}
+
+fn window_conf() -> Conf {
+    Conf {
+        window_title: "Age of History 2 — Rust".to_string(),
+        window_width: 1280,
+        window_height: 760,
+        window_resizable: true,
+        ..Default::default()
+    }
+}
+
+struct App {
+    map: map::GameMap,
+    index: map::MapIndex,
+    meshes: mesh::MapMeshes,
+    camera: Camera2D,
+    selected: Option<u32>,
+    hovered: Option<u32>,
+    pan_drag: Option<Vec2>,
+}
+
+impl App {
+    fn new() -> Self {
+        let path = asset_path(MAP_FILE);
+        let m = map::load_or_generate(&path, PROVINCES, SEED);
+        let meshes = mesh::build(&m);
+        let index = m.index();
+        let camera = Camera2D {
+            zoom: vec2(0.25, 0.25),
+            target: vec2(m.width * 0.5, m.height * 0.5),
+            ..Default::default()
+        };
+        Self {
+            map: m,
+            index,
+            meshes,
+            camera,
+            selected: None,
+            hovered: None,
+            pan_drag: None,
+        }
+    }
+
+    fn zoom_at(&mut self, mouse: Vec2, delta: f32) {
+        let before = self.camera.screen_to_world(mouse);
+        // mouse_wheel: положительное при прокрутке вниз = отдаление.
+        let factor = (-delta * 0.1).exp();
+        self.camera.zoom = (self.camera.zoom * factor).clamp(vec2(0.02, 0.02), vec2(16.0, 16.0));
+        let after = self.camera.screen_to_world(mouse);
+        self.camera.target += before - after;
+    }
+
+    /// Мировых единиц на экран пиксель (учитывает зум и размер окна).
+    fn world_per_px(&self) -> Vec2 {
+        vec2(
+            2.0 / (screen_width() * self.camera.zoom.x),
+            2.0 / (screen_height() * self.camera.zoom.y),
+        )
+    }
+
+    fn pan(&mut self, dt: f32) {
+        let mut dir = vec2(0.0, 0.0);
+        if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+            dir.y -= 1.0;
+        }
+        if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+            dir.y += 1.0;
+        }
+        if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+            dir.x -= 1.0;
+        }
+        if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+            dir.x += 1.0;
+        }
+        if dir != vec2(0.0, 0.0) {
+            // 800 пикселей/сек в мировых единицах.
+            let speed = 800.0 * dt * self.world_per_px();
+            self.camera.target += dir.normalize() * speed;
+        }
+    }
+
+    fn update(&mut self, dt: f32) {
+        self.pan(dt);
+
+        // Экранные пиксели курсора — именно их ждёт screen_to_world
+        // (mouse_position_local даёт [-1..1], с ним выбор был кривым).
+        let (mx, my) = mouse_position();
+        let mouse = vec2(mx, my);
+
+        // Зум колесом к курсору.
+        let (_, wheel) = mouse_wheel();
+        if wheel != 0.0 {
+            self.zoom_at(mouse, wheel);
+        }
+
+        // Панорама правой кнопкой:world-точка под курсором прижат к курсору.
+        if is_mouse_button_pressed(MouseButton::Right) {
+            self.pan_drag = Some(mouse);
+        }
+        if is_mouse_button_down(MouseButton::Right) {
+            if let Some(last) = self.pan_drag {
+                let world_last = self.camera.screen_to_world(last);
+                let world_now = self.camera.screen_to_world(mouse);
+                self.camera.target += world_last - world_now;
+                self.pan_drag = Some(mouse);
+            }
+        } else {
+            self.pan_drag = None;
+        }
+
+        // Наведение и выбор провинции.
+        let world = self.camera.screen_to_world(mouse);
+        let under = self.index.province_at(world.x, world.y);
+        self.hovered = under;
+
+        if is_mouse_button_pressed(MouseButton::Left) {
+            self.selected = under;
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            self.selected = None;
+        }
+    }
+
+    /// Скриптовые проверки без участия человека: вызывается с `--selftest`,
+    /// результаты пишутся в selftest.log. Возвращает true, если всё ок.
+    fn run_selftest(&mut self) -> bool {
+        let mut report: Vec<String> = Vec::new();
+        let mut ok = true;
+        let fail = |report: &mut Vec<String>, ok: &mut bool, msg: String| {
+            eprintln!("[FAIL] {}", msg);
+            report.push(format!("[FAIL] {}", msg));
+            *ok = false;
+        };
+        let pass = |report: &mut Vec<String>, msg: String| {
+            println!("[ok] {}", msg);
+            report.push(format!("[ok] {}", msg));
+        };
+
+        // Простой детерминированный ГПСЧ (LCG).
+        let mut rng: u64 = 0x9E3779B97F4A7C15;
+        let next_f = |rng: &mut u64| -> f32 {
+            *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((*rng >> 33) as f32) / ((u32::MAX) as f32)
+        };
+
+        // 1. Целостность мешей.
+        let mut max_chunk = 0usize;
+        let mut total_tris = 0usize;
+        let mut bad_idx = 0usize;
+        for m in self.meshes.fills.iter().chain(self.meshes.borders.iter()) {
+            max_chunk = max_chunk.max(m.vertices.len());
+            total_tris += m.indices.len() / 3;
+            for &i in &m.indices {
+                if i as usize >= m.vertices.len() {
+                    bad_idx += 1;
+                }
+            }
+        }
+        if bad_idx > 0 {
+            fail(&mut report, &mut ok, format!("меши: {} индексов вне диапазона вершин", bad_idx));
+        } else {
+            pass(&mut report, format!("меши: макс. чанк {} вершин, всего {} треугольников", max_chunk, total_tris));
+        }
+        if max_chunk > 65_535 {
+            fail(&mut report, &mut ok, format!("чанк {} вершин превышает лимит u16", max_chunk));
+        }
+
+        // 2. Round-trip камеры: world -> screen -> world.
+        let w = screen_width();
+        let h = screen_height();
+        let mut worst_rt = 0.0_f32;
+        for _ in 0..200 {
+            let wp = vec2(next_f(&mut rng) * self.map.width, next_f(&mut rng) * self.map.height);
+            let sp = self.camera.world_to_screen(wp);
+            let back = self.camera.screen_to_world(sp);
+            worst_rt = worst_rt.max((back - wp).length());
+        }
+        if worst_rt > 0.5 {
+            fail(&mut report, &mut ok, format!("round-trip камеры: ошибка {:.2} world ед.", worst_rt));
+        } else {
+            pass(&mut report, format!("round-trip камеры: ошибка {:.4} world ед.", worst_rt));
+        }
+
+        // 3. Выбор: индекс против полного перебора (провинции не пересекаются).
+        let mut pick_bad = 0usize;
+        let mut pick_checked = 0usize;
+        for _ in 0..300 {
+            let sp = vec2(next_f(&mut rng) * w, next_f(&mut rng) * h);
+            let wp = self.camera.screen_to_world(sp);
+            let indexed = self.index.province_at(wp.x, wp.y);
+            let brute = self.map.provinces.iter().find(|p| {
+                map::point_in_polygon(wp.x, wp.y, &p.points)
+            }).map(|p| p.id);
+            pick_checked += 1;
+            if indexed != brute {
+                pick_bad += 1;
+                if pick_bad <= 5 {
+                    eprintln!("[pick mismatch] screen ({:.0},{:.0}) world ({:.1},{:.1}): индекс {:?}, перебор {:?}",
+                        sp.x, sp.y, wp.x, wp.y, indexed, brute);
+                }
+            }
+        }
+        if pick_bad > 0 {
+            fail(&mut report, &mut ok, format!("выбор: {} из {} точек не совпало с перебором", pick_bad, pick_checked));
+        } else {
+            pass(&mut report, format!("выбор: {} случайных точек — совпало с перебором", pick_checked));
+        }
+
+        // 4. Центроиди провинций должны попадать в свои провинции.
+        let mut centroid_bad = 0usize;
+        for p in &self.map.provinces {
+            let (c, area) = map::GameMap::centroid(&p.points);
+            if area <= 0.0 {
+                continue;
+            }
+            if self.index.province_at(c[0], c[1]) != Some(p.id) {
+                centroid_bad += 1;
+            }
+        }
+        if centroid_bad > 0 {
+            fail(&mut report, &mut ok, format!("центроиды: {} провинций не находит свой центроид", centroid_bad));
+        } else {
+            pass(&mut report, format!("центроиды: все {} провинций находятся по центру", self.map.provinces.len()));
+        }
+
+        // 5. Зум к курсору сохраняет точку под курсором.
+        let saved_zoom = self.camera.zoom;
+        let saved_target = self.camera.target;
+        let sp = vec2(w * 0.5, h * 0.5);
+        let before = self.camera.screen_to_world(sp);
+        self.zoom_at(sp, 1.0); // отдаление
+        let after = self.camera.screen_to_world(sp);
+        let zoom_err = (after - before).length();
+        self.camera.zoom = saved_zoom;
+        self.camera.target = saved_target;
+        if zoom_err > 0.5 {
+            fail(&mut report, &mut ok, format!("зум к курсору: смещение {:.2} world ед.", zoom_err));
+        } else {
+            pass(&mut report, format!("зум к курсору: смещение {:.4} world ед.", zoom_err));
+        }
+
+        let summary = if ok { "SELFTEST: PASS" } else { "SELFTEST: FAIL" };
+        println!("{}", summary);
+        report.push(summary.to_string());
+        let _ = std::fs::write("selftest.log", report.join("\n"));
+        ok
+    }
+
+    fn draw(&mut self) {
+        clear_background(Color::new(0.04, 0.05, 0.08, 1.0));
+        set_camera(&self.camera);
+
+        // Заполнение провинций.
+        for chunk in &self.meshes.fills {
+            draw_mesh(chunk);
+        }
+        // Границы.
+        for chunk in &self.meshes.borders {
+            draw_mesh(chunk);
+        }
+
+        // Подсветка наведения.
+        if let Some(h) = self.hovered {
+            if Some(h) != self.selected {
+                if let Some(p) = self.map.find(h) {
+                    if let Some(m) = mesh::highlight_mesh(p, [255, 255, 255, 70]) {
+                        draw_mesh(&m);
+                    }
+                }
+            }
+        }
+        // Подсветка выбора.
+        if let Some(s) = self.selected {
+            if let Some(p) = self.map.find(s) {
+                if let Some(m) = mesh::highlight_mesh(p, [255, 220, 80, 120]) {
+                    draw_mesh(&m);
+                }
+            }
+        }
+
+        set_default_camera();
+        self.draw_ui();
+    }
+
+    fn draw_ui(&self) {
+        // Инфо-панель выбранной провинции.
+        if let Some(s) = self.selected {
+            if let Some(p) = self.map.find(s) {
+                let ([cx, cy], _) = map::GameMap::centroid(&p.points);
+                let w = 360.0;
+                let h = 96.0;
+                let x = screen_width() - w - 16.0;
+                let y = 16.0;
+                draw_rectangle(x - 8.0, y - 8.0, w + 16.0, h + 16.0, Color::new(0.0, 0.0, 0.0, 0.55));
+                draw_text(&p.name, x, y + 28.0, 30.0, WHITE);
+                draw_text(
+                    &format!("ID {}  |  центр ({:.0}, {:.0})", p.id, cx, cy),
+                    x,
+                    y + 62.0,
+                    20.0,
+                    LIGHTGRAY,
+                );
+            }
+        }
+
+        // HUD: подсказки и счётчик кадров.
+        draw_text(
+            "ЛКМ — выбрать провинцию | ПКМ/WASD — панорама | колесо — зум | Esc — снять выбор",
+            16.0,
+            screen_height() - 16.0,
+            18.0,
+            GRAY,
+        );
+        draw_text(
+            &format!("FPS: {}", get_fps()),
+            screen_width() - 90.0,
+            screen_height() - 16.0,
+            18.0,
+            if get_fps() >= 50 { GREEN } else { YELLOW },
+        );
+    }
+}
+
+#[macroquad::main(window_conf)]
+async fn main() {
+    // Лимит батча по умолчанию 10k вершин / 5k индексов на draw call —
+    // наши меши больше, macroquad резал их и спамил предупреждениями.
+    gl_set_drawcall_buffer_capacity(65_535, 65_535);
+
+    // Шрифт с кириллицей.
+    let font_path = asset_path(FONT_FILE);
+    match load_ttf_font(font_path.to_str().unwrap()).await {
+        Ok(font) => set_default_font(font),
+        Err(e) => eprintln!("Не удалось загрузить шрифт {:?}: {}", font_path, e),
+    }
+
+    let mut app = App::new();
+
+    // Режим автотеста: прогнать проверки, записать selftest.log и выйти.
+    if std::env::args().any(|a| a == "--selftest") {
+        let ok = app.run_selftest();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    loop {
+        let dt = get_frame_time();
+        app.update(dt);
+        app.draw();
+        next_frame().await
+    }
+}
