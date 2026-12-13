@@ -28,6 +28,8 @@ pub struct MapIndex {
     /// cell -> список id провинций, чей bbox пересекает ячейку
     cell_provinces: Vec<Vec<u32>>,
     provinces: Vec<Province>,
+    /// id -> позиция в `provinces` (иначе поиск был бы O(n) на каждого кандидата)
+    slot_by_id: HashMap<u32, usize>,
 }
 
 impl GameMap {
@@ -36,10 +38,10 @@ impl GameMap {
         let cells_w = ((self.width / cell_size).ceil() as usize).max(1);
         let cells_h = ((self.height / cell_size).ceil() as usize).max(1);
         let mut cell_provinces = vec![Vec::new(); cells_w * cells_h];
-        let mut by_id = HashMap::new();
+        let mut slot_by_id = HashMap::with_capacity(self.provinces.len());
 
-        for p in &self.provinces {
-            by_id.insert(p.id, p.clone());
+        for (slot, p) in self.provinces.iter().enumerate() {
+            slot_by_id.insert(p.id, slot);
             let mut minx = f32::MAX;
             let mut miny = f32::MAX;
             let mut maxx = f32::MIN;
@@ -67,6 +69,7 @@ impl GameMap {
             cells_h,
             cell_provinces,
             provinces: self.provinces.clone(),
+            slot_by_id,
         }
     }
 
@@ -118,7 +121,8 @@ impl MapIndex {
         let ids = &self.cell_provinces[cy * self.cells_w + cx];
         // последняя добавленная — сверху по порядку отрисовки
         for &id in ids.iter().rev() {
-            if let Some(p) = self.provinces.iter().find(|p| p.id == id) {
+            if let Some(&slot) = self.slot_by_id.get(&id) {
+                let p = &self.provinces[slot];
                 if point_in_polygon(x, y, &p.points) {
                     return Some(p.id);
                 }

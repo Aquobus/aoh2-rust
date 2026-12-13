@@ -6,3 +6,4 @@ pub mod bench;
 pub mod gen;
 pub mod map;
 pub mod mesh;
+pub mod view;

@@ -109,7 +109,8 @@ pub fn run(provinces: usize, seed: u64) -> BenchReport {
         rng = rng
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        ((rng >> 33) as f32) / ((u32::MAX) as f32)
+        // Делим на 2^31, а не на u32::MAX: иначе точки занимают лишь четверть карты.
+        ((rng >> 33) as f32) / ((1u64 << 31) as f32)
     };
     let mut hits = 0usize;
     let t = Instant::now();
@@ -129,6 +130,16 @@ pub fn run(provinces: usize, seed: u64) -> BenchReport {
         format!(
             "pick: {} запросов за {} мкс, в среднем {} мкс/запрос, попаданий {} (порог {} мкс)",
             PICK_SAMPLES, total_us, avg_us, hits, PICK_AVG_US_MAX
+        ),
+    );
+    // Быстрый индекс не должен терять точки: замерено 199 999 попаданий из 200 000.
+    check(
+        &mut lines,
+        &mut ok,
+        hits as u64 * 100 >= PICK_SAMPLES * 99,
+        format!(
+            "pick-попадания: {} из {} (ожидается не меньше 99%)",
+            hits, PICK_SAMPLES
         ),
     );
 

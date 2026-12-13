@@ -6,6 +6,11 @@ use crate::map::{GameMap, Province};
 /// Запас ниже лимита u16-индексов (65535) — режем меши на чанки.
 const MAX_CHUNK_VERTS: usize = 60_000;
 
+/// macroquad обрезает geometry() с `indices.len() >= max_indices` (по умолчанию
+/// буфер 65 535 индексов). Квад границы — 4 вершины и 6 индексов, поэтому чанк
+/// границ режем по 10 000 квадов: 40 000 вершин и 60 000 индексов.
+const BORDER_QUADS_PER_CHUNK: usize = 10_000;
+
 /// Статическая геометрия карты: заливки по цветам + полоски границ.
 /// Индексы macroquad — u16, поэтому каждый меж ограничен MAX_CHUNK_VERTS.
 pub struct MapMeshes {
@@ -86,7 +91,7 @@ pub fn build(map: &GameMap) -> MapMeshes {
     }
 
     let mut borders = Vec::new();
-    for chunk in border_points.chunks(MAX_CHUNK_VERTS) {
+    for chunk in border_points.chunks(BORDER_QUADS_PER_CHUNK * 4) {
         // Каждая четвёрка вершин — квад ребра границы: [a, b, b+n, a+n].
         // Разбивка (0,1,2)+(0,2,3); последовательные индексы (3,4,5) вторым
         // треугольником растянули бы серую полосу через соседние рёбра.

@@ -1,4 +1,4 @@
-use aoh2_rust::{map, mesh};
+use aoh2_rust::{map, mesh, view};
 use macroquad::prelude::*;
 use std::path::PathBuf;
 
@@ -39,10 +39,19 @@ struct App {
     index: map::MapIndex,
     meshes: mesh::MapMeshes,
     camera: Camera2D,
+    /// Пикселей на мировую единицу — единственный источник правды о масштабе.
+    scale: f32,
+    /// Размер экрана на прошлом кадре: при ресайзе окна пересчитываем zoom.
+    last_screen: Vec2,
     selected: Option<u32>,
     hovered: Option<u32>,
     pan_drag: Option<Vec2>,
 }
+
+/// Допустимый диапазон масштаба относительно «вся карта вписана в экран».
+/// 0.5 — можно немного отдалиться, 64 — прилично приблизиться.
+const MIN_SCALE_FACTOR: f32 = 0.5;
+const MAX_SCALE_FACTOR: f32 = 64.0;
 
 impl App {
     fn new() -> Self {
@@ -50,8 +59,11 @@ impl App {
         let m = map::load_or_generate(&path, PROVINCES, SEED);
         let meshes = mesh::build(&m);
         let index = m.index();
+
+        let screen = vec2(screen_width(), screen_height());
+        let scale = view::fit_scale(vec2(m.width, m.height), screen);
         let camera = Camera2D {
-            zoom: vec2(0.25, 0.25),
+            zoom: view::zoom_for_scale(scale, screen),
             target: vec2(m.width * 0.5, m.height * 0.5),
             ..Default::default()
         };
@@ -60,27 +72,29 @@ impl App {
             index,
             meshes,
             camera,
+            scale,
+            last_screen: screen,
             selected: None,
             hovered: None,
             pan_drag: None,
         }
     }
 
+    /// Применяет масштаб (пикселей на мировую единицу) с ограничением
+    /// и пересчитывает компоненты zoom под текущий размер окна.
+    fn apply_scale(&mut self, scale: f32) {
+        let screen = vec2(screen_width(), screen_height());
+        let fit = view::fit_scale(vec2(self.map.width, self.map.height), screen);
+        self.scale = scale.clamp(fit * MIN_SCALE_FACTOR, fit * MAX_SCALE_FACTOR);
+        self.camera.zoom = view::zoom_for_scale(self.scale, screen);
+    }
+
     fn zoom_at(&mut self, mouse: Vec2, delta: f32) {
         let before = self.camera.screen_to_world(mouse);
         // mouse_wheel: положительное при прокрутке вниз = отдаление.
-        let factor = (-delta * 0.1).exp();
-        self.camera.zoom = (self.camera.zoom * factor).clamp(vec2(0.02, 0.02), vec2(16.0, 16.0));
+        self.apply_scale(self.scale * (-delta * 0.1).exp());
         let after = self.camera.screen_to_world(mouse);
         self.camera.target += before - after;
-    }
-
-    /// Мировых единиц на экран пиксель (учитывает зум и размер окна).
-    fn world_per_px(&self) -> Vec2 {
-        vec2(
-            2.0 / (screen_width() * self.camera.zoom.x),
-            2.0 / (screen_height() * self.camera.zoom.y),
-        )
     }
 
     fn pan(&mut self, dt: f32) {
@@ -99,12 +113,19 @@ impl App {
         }
         if dir != vec2(0.0, 0.0) {
             // 800 пикселей/сек в мировых единицах.
-            let speed = 800.0 * dt * self.world_per_px();
-            self.camera.target += dir.normalize() * speed;
+            let wpp = view::world_per_px(self.camera.zoom, vec2(screen_width(), screen_height()));
+            self.camera.target += dir.normalize() * (800.0 * dt) * wpp;
         }
     }
 
     fn update(&mut self, dt: f32) {
+        // Ресайз окна: сохраняем масштаб (пикселей на единицу), а не zoom.
+        let screen = vec2(screen_width(), screen_height());
+        if screen != self.last_screen {
+            self.last_screen = screen;
+            self.apply_scale(self.scale);
+        }
+
         self.pan(dt);
 
         // Экранные пиксели курсора — именно их ждёт screen_to_world
@@ -118,7 +139,7 @@ impl App {
             self.zoom_at(mouse, wheel);
         }
 
-        // Панорама правой кнопкой:world-точка под курсором прижат к курсору.
+        // Панорама правой кнопкой: world-точка под курсором прижата к курсору.
         if is_mouse_button_pressed(MouseButton::Right) {
             self.pan_drag = Some(mouse);
         }
@@ -167,15 +188,19 @@ impl App {
             *rng = rng
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            ((*rng >> 33) as f32) / ((u32::MAX) as f32)
+            // Делим на 2^31 (а не на u32::MAX), чтобы получить [0, 1):
+            // с прежним делителем «случайные» точки занимали лишь четверть карты.
+            ((*rng >> 33) as f32) / ((1u64 << 31) as f32)
         };
 
         // 1. Целостность мешей.
         let mut max_chunk = 0usize;
+        let mut max_indices = 0usize;
         let mut total_tris = 0usize;
         let mut bad_idx = 0usize;
         for m in self.meshes.fills.iter().chain(self.meshes.borders.iter()) {
             max_chunk = max_chunk.max(m.vertices.len());
+            max_indices = max_indices.max(m.indices.len());
             total_tris += m.indices.len() / 3;
             for &i in &m.indices {
                 if i as usize >= m.vertices.len() {
@@ -198,11 +223,14 @@ impl App {
                 ),
             );
         }
-        if max_chunk > 65_535 {
+        if max_chunk > 65_535 || max_indices > 65_535 {
             fail(
                 &mut report,
                 &mut ok,
-                format!("чанк {} вершин превышает лимит u16", max_chunk),
+                format!(
+                    "чанк превышает лимит macroquad: {} вершин, {} индексов",
+                    max_chunk, max_indices
+                ),
             );
         }
 
@@ -273,7 +301,7 @@ impl App {
             );
         }
 
-        // 4. Центроиди провинций должны попадать в свои провинции.
+        // 4. Центроиды провинций должны попадать в свои провинции.
         let mut centroid_bad = 0usize;
         for p in &self.map.provinces {
             let (c, area) = map::GameMap::centroid(&p.points);
@@ -306,11 +334,13 @@ impl App {
         // 5. Зум к курсору сохраняет точку под курсором.
         let saved_zoom = self.camera.zoom;
         let saved_target = self.camera.target;
+        let saved_scale = self.scale;
         let sp = vec2(w * 0.5, h * 0.5);
         let before = self.camera.screen_to_world(sp);
         self.zoom_at(sp, 1.0); // отдаление
         let after = self.camera.screen_to_world(sp);
         let zoom_err = (after - before).length();
+        self.apply_scale(saved_scale);
         self.camera.zoom = saved_zoom;
         self.camera.target = saved_target;
         if zoom_err > 0.5 {
@@ -323,6 +353,37 @@ impl App {
             pass(
                 &mut report,
                 format!("зум к курсору: смещение {:.4} world ед.", zoom_err),
+            );
+        }
+
+        // 6. Стартовый вид: вся карта должна помещаться в окно, пиксели квадратные.
+        let visible = view::visible_world(self.camera.zoom);
+        let wpp = view::world_per_px(self.camera.zoom, vec2(w, h));
+        if visible.x + 1.0 < self.map.width || visible.y + 1.0 < self.map.height {
+            fail(
+                &mut report,
+                &mut ok,
+                format!(
+                    "стартовый вид: видно {:.0}x{:.0}, карта {:.0}x{:.0}",
+                    visible.x, visible.y, self.map.width, self.map.height
+                ),
+            );
+        } else if (wpp.x - wpp.y).abs() > 1e-3 {
+            fail(
+                &mut report,
+                &mut ok,
+                format!(
+                    "стартовый вид: пиксели растянуты ({:.5} против {:.5} world/px)",
+                    wpp.x, wpp.y
+                ),
+            );
+        } else {
+            pass(
+                &mut report,
+                format!(
+                    "стартовый вид: видно {:.0}x{:.0} при карте {:.0}x{:.0}",
+                    visible.x, visible.y, self.map.width, self.map.height
+                ),
             );
         }
 
@@ -426,7 +487,8 @@ async fn main() {
 
     // Шрифт с кириллицей.
     let font_path = asset_path(FONT_FILE);
-    match load_ttf_font(font_path.to_str().unwrap()).await {
+    let font_path_str = font_path.to_string_lossy();
+    match load_ttf_font(&font_path_str).await {
         Ok(font) => set_default_font(font),
         Err(e) => eprintln!("Не удалось загрузить шрифт {:?}: {}", font_path, e),
     }
